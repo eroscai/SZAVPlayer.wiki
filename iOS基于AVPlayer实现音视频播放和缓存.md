@@ -1,5 +1,9 @@
+# 前言
+
+最近正好在开发音频播放功能，所以基于AVPlayer实现了[SZAVPlayer](https://github.com/eroscai/SZAVPlayer)这个库，完整实现了音频播放功能，同时实现了缓存。在实现缓存的时候遇到了不少坑，所以找个地方记录一下。
+
 在iOS系统里实现音视频播放有很多种方式，这里贴一下苹果WWDC上的一个架构图：
-![iOS音视频架构图](http://devstreaming.apple.com/videos/wwdc/2016/507n0zrhzxdzmg20zcl/507/images/507_734x413.jpg)
+![iOS音视频架构图](https://caisanze.com/images/swift-avplayer.jpg)
 
 图里很清晰的讲述了各个库之间的依赖关系。AudioToolbox是较底层的音视频处理库，一般专业的音视频播放器和编辑器都会基于这个库进行开发，例如这个[AudioKit](https://github.com/AudioKit/AudioKit)。AVFoundation是更上一层的封装好的库，一般常规的音视频播放需求都会使用这个库进行开发，本文要讲的AVPlayer就属于AVFoundation。
 
@@ -9,11 +13,11 @@
 
 - AVPlayer
 
-    `AVPlayer`需要`AVPlayerItem`、`AVAsset`、`AVPlayerLayer`等功能类配对使用，支持本地和远程音视频的播放。可以通过添加observer的方式获取到当前播放时间、总播放时间等信息。
+    `AVPlayer` 需要 `AVPlayerItem` 、 `AVAsset` 、 `AVPlayerLayer` 等功能类配对使用，支持本地和远程音视频的播放。可以通过添加observer的方式获取到当前播放时间、总播放时间等信息。
     
 - AVPlayerItem
     
-    封装了`AVPlayer`播放用的`AVAsset`的时间以及播放相关的状态变化。可以添加observer进行状态变化的监听，比如是否可以播放、播放失败、加载进度、开始缓冲、缓冲结束等等。
+    封装了 `AVPlayer` 播放用的 `AVAsset` 的时间以及播放相关的状态变化。可以添加observer进行状态变化的监听，比如是否可以播放、播放失败、加载进度、开始缓冲、缓冲结束等等。
     
 - AVAsset
 
@@ -30,12 +34,12 @@
 1. 使用URL初始化AVURLAsset，并提前进行异步加载，下方的“问题整理”部分有更细致的说明。
 2. 使用上一步初始化好的Asset创建AVPlayerItem，配置好需要的各类属性。
 3. 添加各类监听。
-
-   > AVPlayer监听（player.addPeriodicTimeObserver）
-
-   > AVPlayerItem监听（status / loadedTimeRanges / playbackBufferEmpty / playbackLikelyToKeepUp等）
-   
-   > NotificationCenter监听（AVPlayerItemDidPlayToEndTime / AVPlayerItemPlaybackStalled等）。
+    
+    > AVPlayer监听（player.addPeriodicTimeObserver）
+    
+    > AVPlayerItem监听（status / loadedTimeRanges / playbackBufferEmpty / playbackLikelyToKeepUp等）
+    
+    > NotificationCenter监听（AVPlayerItemDidPlayToEndTime / AVPlayerItemPlaybackStalled等）。
     
 4. 如果是视频播放就创建AVPlayerLayer，如果是音频播放可跳过此步。
 5. 等待状态变化的通知。在第2步添加好监听的话可以接收到readyToPlay的变化通知，此时可以调用AVPlayer的play和pause方法控制播放和暂停。
@@ -78,9 +82,73 @@
 4. 添加AVPlayerItem监听。
 5. 等待状态变化的通知，并开始正常使用。
 
-# AVPlayer缓存原理及问题整理
+## 捕获视频画面的输出（比如想要同时绘制到多个View上时）
 
-最近正好在开发音频播放功能，所以基于AVPlayer实现了[SZAVPlayer](https://github.com/eroscai/SZAVPlayer)这个库，完整实现了音频播放功能，同时实现了缓存。在实现缓存的时候遇到了不少坑，接下来着重讲一下相关问题。
+1. 创建 `AVPlayerItemVideoOutput` ，设定输出的相关参数。
+
+    ```swift
+    private let videoOutputQueue: DispatchQueue = DispatchQueue(label: "com.SZAVPlayer.videoOutput")
+    
+    let settings: [String: Any] = [String(kCVPixelBufferPixelFormatTypeKey): NSNumber(value: kCVPixelFormatType_32BGRA)]
+    let videoOutput = AVPlayerItemVideoOutput(outputSettings: settings)
+    videoOutput.setDelegate(self, queue: videoOutputQueue)
+    ```
+2. 创建 `CADisplayLink` ，用来后续实时的捕获视频画面。
+
+    ```swift
+    let link = CADisplayLink(target: self, selector: #selector(handleDisplayLinkCallback))
+    link.add(to: RunLoop.current, forMode: .default)
+    // 需要先暂停，在确定到视频已开始播放以后再取消暂停
+    link.isPaused = true
+    ```
+2.  `AVPlayerItem` 创建好以后使用 `add(_ output: AVPlayerItemOutput)` 方法添加output到playerItem上。
+3. 调用play方法播放之前需要调用一下 `requestNotificationOfMediaDataChange` 方法，此方法会在视频开始播放时触发 `AVPlayerItemOutputPullDelegate` 的方法。
+
+    ```swift
+    videoOutput.requestNotificationOfMediaDataChange(withAdvanceInterval: 0.03)
+    ```
+3. 监听 `AVPlayerItemOutputPullDelegate` 的方法并开始捕获。
+
+    ```swift
+    public func outputMediaDataWillChange(_ sender: AVPlayerItemOutput) {
+        // 取消暂停，开始捕获
+        displayLink?.isPaused = false
+    }
+    ```
+4. 捕获方法 `handleDisplayLinkCallback` 参考代码
+
+    ```swift
+    @objc private func handleDisplayLinkCallback(sender: CADisplayLink) {
+        let nextVSync = sender.timestamp + sender.duration
+        let outputItemTime = videoOutput.itemTime(forHostTime: nextVSync)
+        guard videoOutput.hasNewPixelBuffer(forItemTime: outputItemTime) else { return }
+
+        if let pixelBuffer = videoOutput.copyPixelBuffer(forItemTime: outputItemTime, itemTimeForDisplay: nil) {
+            CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+            let bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue)
+            let cgContext = CGContext(data: CVPixelBufferGetBaseAddress(pixelBuffer),
+                                      width: CVPixelBufferGetWidth(pixelBuffer),
+                                      height: CVPixelBufferGetHeight(pixelBuffer),
+                                      bitsPerComponent: 8,
+                                      bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer),
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: bitmapInfo.rawValue)
+            if let cgContext = cgContext,
+                let cgImage = cgContext.makeImage()
+            {
+                delegate?.avplayer(self, didOutput: cgImage)
+            }
+
+            CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly)
+        }
+    }
+    ```
+
+
+> 以上所有过程可以参考 `SZAVPlayer` 库Example上的实现例子
+
+
+# AVPlayer缓存原理及问题整理
 
 AVPlayer的缓存原理以及实现思路讲解文章已经有很多现成的，而且讲解的也比较细，可以直接查阅，地址如下：
 
@@ -90,7 +158,7 @@ AVPlayer的缓存原理以及实现思路讲解文章已经有很多现成的，
 
 往下阅读之前确保已经仔细阅读上面列举文章之一，或者已经足够熟悉AVAssetResourceLoaderDelegate。
 
-## 缓存遇到的问题整理
+## 问题整理
 
 ### AVAsset的异步加载
 
@@ -108,7 +176,7 @@ AVPlayer的缓存原理以及实现思路讲解文章已经有很多现成的，
 
 ### AVAssetResourceLoaderDelegate设置
 
-`AVAssetResourceLoaderDelegate`设置时必须配对非常规schema，就是非http/https的自定义schema，否则这个delegate里的方法是不会有机会被调用。通常会采取如下做法：
+ `AVAssetResourceLoaderDelegate` 设置时必须配对非常规schema，就是非http/https的自定义schema，否则这个delegate里的方法是不会有机会被调用。通常会采取如下做法：
 
 - 把自定义schema先拼接到最前面进行Asset的初始化，然后需要使用url时再从最前面剔除自定义schema获取原始链接
 - 把原始链接和自定义schema的url分别存储，后续场景中需要哪个就使用哪个
@@ -119,7 +187,7 @@ AVPlayer的缓存原理以及实现思路讲解文章已经有很多现成的，
 
 AVAssetResourceLoader的执行过程可以简单理解为ContentInfoRequest和DataRequest两部分。
 
-> AVAssetResourceLoader发的请求都是AVAssetResourceLoadingRequest类型，里面包含`contentInformationRequest`和`dataRequest`两个属性。
+> AVAssetResourceLoader发的请求都是AVAssetResourceLoadingRequest类型，里面包含 `contentInformationRequest` 和 `dataRequest` 两个属性。
 
 #### ContentInfoRequest
 
@@ -171,7 +239,7 @@ AVPlayer会先发一个ContentInfoRequest请求，通常是2字节大小。Resou
 
 当发起的数据请求有数据返回时需要实时反馈给AVAssetResourceLoader的AVAssetResourceLoadingRequest，然后AVAssetResourceLoader会自行判断Player是否可以播放、是否超时、是否出错等等状态，并通知到各个监听者。
 
-> 此部分实现代码可参考`SZAVPlayerAssetLoader`的`handleDataRequest`方法。其中由`SZAVPlayerDataLoader`负责管理和维护数据请求相关操作。
+> 此部分实现代码可参考 `SZAVPlayerAssetLoader` 的 `handleDataRequest` 方法。其中由 `SZAVPlayerDataLoader` 负责管理和维护数据请求相关操作。
 
 ## 片段请求异常结束时是否缓存已加载数据
 
@@ -183,7 +251,7 @@ AVPlayer会先发一个ContentInfoRequest请求，通常是2字节大小。Resou
 
 ## 无网环境下是否可以播放
 
-如果实现了完整的`AVAssetResourceLoaderDelegate`流程，在调用AVAsset的`loadValuesAsynchronously`方法时不管有网还是无网都会走上面讲的AVAssetResourceLoader适配流程，所以在无网状态下也能正常播放已缓存的部分。
+如果实现了完整的 `AVAssetResourceLoaderDelegate` 流程，在调用AVAsset的 `loadValuesAsynchronously` 方法时不管有网还是无网都会走上面讲的AVAssetResourceLoader适配流程，所以在无网状态下也能正常播放已缓存的部分。
 
 > 如果考虑无网模式下也要正常播放的话除了数据缓存以外ContentInfoRequest部分也要持久化到本地，否则ResourceLoader过程的第一步就走不通。
 
@@ -191,6 +259,6 @@ AVPlayer会先发一个ContentInfoRequest请求，通常是2字节大小。Resou
 
 基于AVPlayer实现音视频播放相对来说是较理想的实现方式，能够满足常规的音视频播放需求。不过在调研过程中发现市面上的文章和现有库都很零散或者处于不在维护的状态，同时AVPlayer的AVAssetResourceLoader这部分除了基本的描述信息以外基本属于黑盒状态，需要自己在各个系统下摸索出来规律，而且不排除在后续的新系统中这些规律还会不断变化。
 
-基于以上这些原因决定开始编写这个库，是使用Swift编写的。目前支持音频播放，以经过完整的测试接入到自己的音频项目，后续也会支持视频播放。
+基于以上这些原因决定开始编写这个库，是使用Swift编写的。目前支持音视频播放，以经过完整的测试接入到自己的音频项目。
 
 欢迎大家提issue以及共同参与后续维护。
